@@ -1,0 +1,45 @@
+## .NET / Visual Studio 构建产物
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.userprefs
+*.Cache
+*.pdb
+*.dll
+*.exe
+*.deps.json
+*.runtimeconfig.json
+
+## 本地运行包（含第三方二进制，不进 Git；请在 GitHub Release 下载）
+dist/
+
+## 临时文件 / 调试产物
+*.tmp
+*.log
+*.dxf
+*.dwg
+*.png
+!docs/screenshots/*.png
+Thumbs.db
+Desktop.ini
+
+## Rider / VS Code
+.idea/
+.vscode/
+
+artifacts/
+dist-v2/
+
+dist-v2.1/
+
+dist-v2.2/
+
+# Customer drawing screenshots stay local
+docs/screenshots/
+*.tzreview.json
+publish/
+*.zip

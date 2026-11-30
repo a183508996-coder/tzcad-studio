@@ -1,0 +1,18 @@
+name: Windows build and geometry checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build TzCadViewer.sln -c Release
+      - name: Geometry checks (no private drawings)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts/empty-samples | Out-Null
+          dotnet TzCadViewer/bin/Release/net8.0-windows/TzCadViewer.dll --verify artifacts/empty-samples artifacts/geometry-checks
