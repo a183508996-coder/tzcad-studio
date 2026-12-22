@@ -43,3 +43,12 @@ docs/screenshots/
 *.tzreview.json
 publish/
 *.zip
+
+# Rust build output and the bundled application icon
+target/
+!rust-viewer/assets/icon.png
+
+# Local CAD attachments and reference exports
+*.[dD][wW][gG]
+*.[dD][xX][fF]
+*.compatibility.json
