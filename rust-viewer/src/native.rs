@@ -1,3 +1,6 @@
+pub mod setup;
+#[cfg(windows)]
+mod shell;
 use crate::{dwg, model::Drawing};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashMap};
@@ -76,50 +79,9 @@ pub fn cached(sha: &str) -> Result<Option<(PathBuf, Mapping)>> {
 }
 
 #[cfg(windows)]
-fn auto_cad() -> Result<(PathBuf, String)> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    let profile = env::var("TZCAD_TIANZHENG_PROFILE").unwrap_or_else(|_| "TArch30V2".into());
-    let reg = |args: &[&str]| -> Result<String> {
-        let output = Command::new("reg.exe")
-            .args(args)
-            .creation_flags(0x08000000)
-            .output()?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let current = r"HKCU\SOFTWARE\Autodesk\AutoCAD\R24.2";
-    let installed = r"HKLM\SOFTWARE\Autodesk\AutoCAD\R24.2";
-    let suffix = format!(r"\Profiles\{profile}").to_ascii_lowercase();
-    let list = reg(&["query", current, "/s", "/k", "/f", &profile])?;
-    let product = list
-        .lines()
-        .find_map(|line| {
-            let lower = line.trim().to_ascii_lowercase();
-            if !lower.ends_with(&suffix) {
-                return None;
-            }
-            line.trim().split('\\').nth(5).map(str::to_owned)
-        })
-        .context("找不到天正 T30 的 AutoCAD 2023 配置，请从天正启动一次 AutoCAD")?;
-    let path = if let Some(exe) = env::var_os("TZCAD_ACAD_EXE") {
-        PathBuf::from(exe)
-    } else {
-        let key = format!(r"{installed}\{product}");
-        let output = reg(&["query", &key, "/v", "AcadLocation"])?;
-        let location = output
-            .lines()
-            .find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim()))
-            .context("找不到 AutoCAD 2023，亦可设置 TZCAD_ACAD_EXE")?;
-        Path::new(location).join("acad.exe")
-    };
-    ensure!(path.is_file(), "找不到 AutoCAD 2023 的 acad.exe");
-    Ok((path, profile))
-}
-
-#[cfg(windows)]
 pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
+    use std::ffi::OsStr;
     use std::io::Write;
-    use std::process::Command;
     use std::time::{Duration, Instant};
     let targets: BTreeSet<_> = drawing
         .spaces
@@ -133,7 +95,7 @@ pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
         })
         .collect();
     ensure!(!targets.is_empty(), "当前图纸没有可提交给天正补全的对象");
-    let (acad, profile) = auto_cad()?;
+    let (acad, profile) = setup::resolve()?;
     let root = cache()
         .context("找不到本地缓存目录")?
         .join("RustNative-v1")
@@ -185,13 +147,19 @@ pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
         "(if (and tzcheck (not (findfile (strcat tzn \"complete.txt\")))) (close (open (strcat tzn \"failed.txt\") \"w\")))\n"
     )?;
     writer.flush()?;
-    let mut child = Command::new(acad)
-        .arg(&input)
-        .args(["/p", &profile, "/nologo", "/b"])
-        .arg(&script)
-        .current_dir(&job)
-        .spawn()
-        .context("无法启动天正 AutoCAD")?;
+    let child = shell::launch(
+        &acad,
+        &job,
+        &[
+            input.as_os_str(),
+            OsStr::new("/p"),
+            OsStr::new(&profile),
+            OsStr::new("/nologo"),
+            OsStr::new("/b"),
+            script.as_os_str(),
+        ],
+    )
+    .context("无法启动天正 AutoCAD")?;
     let start = Instant::now();
     loop {
         if job.join("complete.txt").is_file() {
@@ -200,7 +168,7 @@ pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
         if job.join("failed.txt").is_file() {
             bail!("天正模块未处理这张副本，请确认 T30 已加载");
         }
-        if child.try_wait()?.is_some() {
+        if child.exited()? {
             bail!("AutoCAD 在补全完成前退出");
         }
         if start.elapsed() > Duration::from_secs(1800) {

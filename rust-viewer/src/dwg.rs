@@ -34,6 +34,11 @@ pub fn open(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
     Ok(drawing)
 }
 
+pub fn open_baseline(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
+    let (bytes, hash, _) = read_json(path, supplied)?;
+    decode(&bytes, hash)
+}
+
 fn read_json(path: &Path, supplied: Option<&Path>) -> Result<(Vec<u8>, String, Option<i32>)> {
     let input = fs::canonicalize(path).with_context(|| format!("无法打开 {}", path.display()))?;
     let suffix = path

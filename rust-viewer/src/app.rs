@@ -117,7 +117,14 @@ struct Loaded {
     result: Result<Drawing, String>,
     recovering: bool,
 }
+struct NativeDialog {
+    settings: native::setup::Settings,
+    installations: Vec<native::setup::Installation>,
+    status: String,
+}
+
 pub struct App {
+    native_dialog: Option<NativeDialog>,
     docs: Vec<Session>,
     active: usize,
     panel: Panel,
@@ -177,6 +184,7 @@ impl App {
         ctx.set_fonts(fonts);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
+            native_dialog: None,
             docs: vec![],
             active: 0,
             panel: Panel::Layers,
@@ -254,7 +262,7 @@ impl App {
         std::thread::spawn(move || {
             let timer = Instant::now();
             let result = (|| {
-                let drawing = dwg::open(&path, None)?;
+                let drawing = dwg::open_baseline(&path, None)?;
                 native::recover(&path, &drawing)?;
                 dwg::open(&path, None)
             })()
@@ -675,6 +683,13 @@ impl App {
                     self.recover(ctx);
                 }
                 ui.separator();
+                if ui.small_button("天正设置").clicked() {
+                    self.native_dialog = Some(NativeDialog {
+                        settings: native::setup::Settings::load(),
+                        installations: native::setup::installed(),
+                        status: String::new(),
+                    });
+                }
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
                         .desired_width(138.)
@@ -721,6 +736,122 @@ impl App {
             }
         });
     }
+
+    fn native_settings(&mut self, ctx: &Context) {
+        let Some(dialog) = self.native_dialog.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("天正设置")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(575.)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("重新检测").clicked() {
+                        dialog.installations = native::setup::installed();
+                    }
+                    if ui.button("使用自动识别").clicked() {
+                        dialog.settings.acad.clear();
+                        dialog.settings.profile.clear();
+                    }
+                });
+                egui::ComboBox::from_id_salt("installed-cad")
+                    .selected_text(format!(
+                        "检测到 {} 项 AutoCAD / 天正配置",
+                        dialog.installations.len()
+                    ))
+                    .show_ui(ui, |ui| {
+                        for item in &dialog.installations {
+                            if ui
+                                .button(format!("{}  ·  {}", item.profile, item.exe.display()))
+                                .clicked()
+                            {
+                                dialog.settings.acad = item.exe.to_string_lossy().into_owned();
+                                dialog.settings.profile.clone_from(&item.profile);
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.label("AutoCAD 程序");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.settings.acad)
+                            .desired_width(430.)
+                            .hint_text("自动识别或选择 acad.exe"),
+                    );
+                    if ui.button("选择").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Windows 程序", &["exe"])
+                            .pick_file()
+                        {
+                            dialog.settings.acad = path.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("天正配置");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.settings.profile)
+                            .hint_text("自动识别，例如 TArch30V2"),
+                    );
+                });
+                ui.separator();
+                ui.label("天正启动器");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.settings.launcher)
+                            .desired_width(430.)
+                            .hint_text("可选，选择天正安装目录下的 TGStart.exe"),
+                    );
+                    if ui.button("选择").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Windows 程序", &["exe"])
+                            .pick_file()
+                        {
+                            dialog.settings.launcher = path.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("检查配置").clicked() {
+                        dialog.status = match dialog.settings.resolve(&dialog.installations) {
+                            Ok((exe, profile)) => format!("可用配置：{profile}\n{}", exe.display()),
+                            Err(error) => error.to_string(),
+                        };
+                    }
+                    if ui
+                        .add_enabled(
+                            !dialog.settings.launcher.trim().is_empty(),
+                            egui::Button::new("启动天正"),
+                        )
+                        .clicked()
+                    {
+                        dialog.status = dialog.settings.start_launcher().map_or_else(
+                            |error| error.to_string(),
+                            |_| "已启动天正。配置完成后请重新检测。".into(),
+                        );
+                    }
+                    if ui.button("保存").clicked() {
+                        match dialog.settings.save() {
+                            Ok(()) => {
+                                self.status = "已保存本机天正设置。".into();
+                                close = true;
+                            }
+                            Err(error) => dialog.status = error.to_string(),
+                        }
+                    }
+                });
+                if !dialog.status.is_empty() {
+                    ui.label(&dialog.status);
+                }
+            });
+        if close || !open {
+            self.native_dialog = None;
+        }
+    }
+
     fn side(&mut self, ctx: &Context) {
         if !self.show_panel {
             return;
@@ -988,6 +1119,7 @@ impl eframe::App for App {
         self.bottom(ctx);
         self.side(ctx);
         self.canvas(ctx);
+        self.native_settings(ctx);
     }
 }
 fn self_crosses(points: &[Pt]) -> bool {

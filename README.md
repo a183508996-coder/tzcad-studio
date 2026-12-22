@@ -10,7 +10,9 @@ Rust 程序使用本机 [GNU LibreDWG](https://www.gnu.org/software/libredwg/) �
 
 ## 用本机天正补全
 
-遇到缺少代理几何的天正对象时，可以在顶部点「天正补全」。Windows 版使用已安装的 AutoCAD 2023 和天正 T30 建筑配置（默认 `TArch30V2`），在本机创建副本并分解可恢复对象。原图不写入。补回的图元沿用原句柄和图层；同一文件重新打开时可直接读取本地补全缓存。AutoCAD 有提示时，请在 AutoCAD 窗口处理后等待补全。非标准安装可通过 `TZCAD_ACAD_EXE` 与 `TZCAD_TIANZHENG_PROFILE` 指定程序和配置。
+遇到缺少代理几何的天正对象时，在顶部点「天正补全」。Windows 版从注册表识别已安装的 AutoCAD 与天正配置。多套安装可以在「天正设置」选择，也可以手动指定 `acad.exe`、天正配置及可选的 `TGStart.exe`。启动器用于首次启动天正并生成配置。路径只保存在本机。命令行可以用 `--native-status` 检查当前识别结果，或用 `TZCAD_ACAD_EXE` 与 `TZCAD_TIANZHENG_PROFILE` 覆盖配置。
+
+补全处理本机副本。补回的图元沿用原句柄和图层，同一文件重新打开时可读取本地缓存。AutoCAD 有提示时请在其窗口处理，再等待补全。本机已验证 AutoCAD 2023 与天正 T30 V2.0。
 
 仍有缺失时请查看兼容性提示。补全不会产生缺失的外部参照文件，精确文字、填充及原生布局仍需在天正复核。
 

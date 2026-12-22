@@ -27,6 +27,11 @@ fn inspect(path: &Path, tool: Option<&Path>) -> Result<()> {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--native-status") {
+        let (exe, profile) = native::setup::resolve()?;
+        println!("{}", serde_json::json!({"acad":exe,"profile":profile}));
+        return Ok(());
+    }
     if args
         .first()
         .is_some_and(|a| a == "--inspect" || a == "--native-inspect")
@@ -34,7 +39,7 @@ fn main() -> Result<()> {
         let path = PathBuf::from(args.get(1).context("用法: --inspect 图纸 [LibreDWG目录]")?);
         let tool = args.get(2).map(PathBuf::from);
         if args[0] == "--native-inspect" {
-            let drawing = dwg::open(&path, tool.as_deref())?;
+            let drawing = dwg::open_baseline(&path, tool.as_deref())?;
             native::recover(&path, &drawing)?;
         }
         return inspect(&path, tool.as_deref());

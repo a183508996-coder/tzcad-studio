@@ -11,3 +11,16 @@ jobs:
         run: cargo fmt --manifest-path rust-viewer/Cargo.toml -- --check
       - name: Test Rust viewer
         run: cargo test --locked --manifest-path rust-viewer/Cargo.toml --release
+      - name: Verify behavior without AutoCAD or Tianzheng installed
+        shell: pwsh
+        env:
+          TZCAD_ACAD_EXE: ''
+          TZCAD_TIANZHENG_PROFILE: ''
+        run: |
+          cargo build --locked --manifest-path rust-viewer/Cargo.toml --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $output = & ./rust-viewer/target/release/tzcad-studio.exe --native-status 2>&1
+          if ($LASTEXITCODE -ne 1 -or "$output" -notmatch '未找到已安装并配置天正的 AutoCAD') {
+            throw "Expected missing-installation status. Output: $output"
+          }
+          exit 0
