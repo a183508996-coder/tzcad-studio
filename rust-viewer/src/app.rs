@@ -2,6 +2,7 @@ mod canvas;
 use crate::{
     dwg,
     model::*,
+    native,
     view::{self, Camera, Mark},
 };
 use eframe::egui::{self, Color32, Context, Key};
@@ -114,6 +115,7 @@ struct Loaded {
     path: PathBuf,
     time: u128,
     result: Result<Drawing, String>,
+    recovering: bool,
 }
 pub struct App {
     docs: Vec<Session>,
@@ -233,6 +235,35 @@ impl App {
                 path,
                 time: timer.elapsed().as_millis(),
                 result,
+                recovering: false,
+            });
+            ctx.request_repaint();
+        });
+    }
+    fn recover(&mut self, ctx: &Context) {
+        let Some(doc) = self.doc() else { return };
+        let path = doc.path.clone();
+        if self.opening.contains(&path) {
+            return;
+        }
+        self.opening.push(path.clone());
+        self.pending += 1;
+        self.status = "天正正在处理临时副本。请查看 AutoCAD 是否有待确认提示。".into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let timer = Instant::now();
+            let result = (|| {
+                let drawing = dwg::open(&path, None)?;
+                native::recover(&path, &drawing)?;
+                dwg::open(&path, None)
+            })()
+            .map_err(|e: anyhow::Error| format!("{e:#}"));
+            let _ = tx.send(Loaded {
+                path,
+                time: timer.elapsed().as_millis(),
+                result,
+                recovering: true,
             });
             ctx.request_repaint();
         });
@@ -272,6 +303,40 @@ impl App {
             self.pending = self.pending.saturating_sub(1);
             self.opening.retain(|p| p != &msg.path);
             match msg.result {
+                Ok(data) if msg.recovering => {
+                    if let Some(doc) = self
+                        .docs
+                        .iter_mut()
+                        .find(|d| d.path == msg.path && d.drawing.sha256 == data.sha256)
+                    {
+                        let before = doc.space().missing;
+                        let old_layer = doc
+                            .drawing
+                            .layers
+                            .iter()
+                            .map(|l| (l.name.as_str(), l.visible))
+                            .collect::<std::collections::HashMap<_, _>>();
+                        doc.drawing = Drawing {
+                            layers: data
+                                .layers
+                                .into_iter()
+                                .map(|mut layer| {
+                                    if let Some(on) = old_layer.get(layer.name.as_str()) {
+                                        layer.visible = *on;
+                                    }
+                                    layer
+                                })
+                                .collect(),
+                            ..data
+                        };
+                        doc.index = doc.index.min(doc.drawing.spaces.len() - 1);
+                        doc.layer_view = LayerView::default();
+                        doc.selected = None;
+                        doc.cache = None;
+                        self.status =
+                            format!("天正处理结束 · 缺失记录 {before} → {}", doc.space().missing);
+                    }
+                }
                 Ok(data) => {
                     self.recent.retain(|x| x != &msg.path);
                     self.recent.insert(0, msg.path.clone());
@@ -597,6 +662,18 @@ impl App {
                         ui.close();
                     }
                 });
+                if self.doc().is_some_and(|d| {
+                    d.space()
+                        .issues
+                        .iter()
+                        .any(|i| i.missing && i.kind.starts_with("TCH_"))
+                }) && ui
+                    .button("天正补全")
+                    .on_hover_text("使用本机 AutoCAD 2023 和天正 T30")
+                    .clicked()
+                {
+                    self.recover(ctx);
+                }
                 ui.separator();
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.query)

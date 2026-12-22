@@ -1,6 +1,7 @@
 mod app;
 mod dwg;
 mod model;
+mod native;
 mod view;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ fn inspect(path: &Path, tool: Option<&Path>) -> Result<()> {
         "missing":model::missing_by_type(&s.issues).values().sum::<usize>(),
         "missing_by_type":model::missing_by_type(&s.issues),
         "precision_notes":s.issues.iter().filter(|i|!i.missing).count(),
+        "native_recovered":s.issues.iter().filter(|i|i.message.starts_with("由本机天正")).count(),
     })).collect();
     println!(
         "{}",
@@ -25,9 +27,16 @@ fn inspect(path: &Path, tool: Option<&Path>) -> Result<()> {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|a| a == "--inspect") {
+    if args
+        .first()
+        .is_some_and(|a| a == "--inspect" || a == "--native-inspect")
+    {
         let path = PathBuf::from(args.get(1).context("用法: --inspect 图纸 [LibreDWG目录]")?);
         let tool = args.get(2).map(PathBuf::from);
+        if args[0] == "--native-inspect" {
+            let drawing = dwg::open(&path, tool.as_deref())?;
+            native::recover(&path, &drawing)?;
+        }
         return inspect(&path, tool.as_deref());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?;

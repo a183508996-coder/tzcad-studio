@@ -13,6 +13,28 @@ use std::{
 };
 
 pub fn open(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
+    let (bytes, hash, exit_code) = read_json(path, supplied)?;
+    let mut drawing = match crate::native::cached(&hash).and_then(|job| {
+        job.map(|(output, mapping)| native_shapes(&output, supplied, &mapping))
+            .transpose()
+    }) {
+        Ok(Some(parts)) => decode_internal(&bytes, hash, &parts, None)?,
+        Ok(None) => decode(&bytes, hash)?,
+        Err(error) => {
+            let mut drawing = decode(&bytes, hash)?;
+            drawing.warnings.push(format!("天正缓存无法读取：{error}"));
+            drawing
+        }
+    };
+    if let Some(code) = exit_code {
+        drawing
+            .warnings
+            .push(format!("LibreDWG 退出码 {code}，请核对读取范围。"));
+    }
+    Ok(drawing)
+}
+
+fn read_json(path: &Path, supplied: Option<&Path>) -> Result<(Vec<u8>, String, Option<i32>)> {
     let input = fs::canonicalize(path).with_context(|| format!("无法打开 {}", path.display()))?;
     let suffix = path
         .extension()
@@ -84,14 +106,11 @@ pub fn open(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
         status.code(),
         size
     );
-    let mut drawing = decode(&fs::read(output)?, hash)?;
-    if !status.success() {
-        drawing.warnings.push(format!(
-            "LibreDWG 退出码 {:?}，请核对读取范围。",
-            status.code()
-        ))
-    }
-    Ok(drawing)
+    Ok((
+        fs::read(output)?,
+        hash,
+        (!status.success()).then(|| status.code().unwrap_or(-1)),
+    ))
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
@@ -366,7 +385,13 @@ struct Block {
     ids: Vec<i64>,
     layout: i64,
 }
+#[derive(Default)]
+struct Recovered {
+    parts: Vec<(Ink, Shape)>,
+    complete: bool,
+}
 struct Decoder<'a> {
+    recovered: &'a HashMap<i64, Recovered>,
     raw: HashMap<i64, &'a RawValue>,
     classes: HashMap<i64, String>,
     layers: Vec<Layer>,
@@ -393,6 +418,59 @@ impl Scene {
     }
 }
 pub fn decode(bytes: &[u8], sha256: String) -> Result<Drawing> {
+    decode_internal(bytes, sha256, &HashMap::new(), None)
+}
+
+fn native_shapes(
+    output: &Path,
+    supplied: Option<&Path>,
+    mapping: &crate::native::Mapping,
+) -> Result<HashMap<i64, Recovered>> {
+    if mapping.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: HashSet<_> = mapping.values().flatten().copied().collect();
+    let (bytes, hash, _) = read_json(output, supplied)?;
+    let drawing = decode_internal(&bytes, hash, &HashMap::new(), Some(&ids))?;
+    let model = drawing.spaces.first().context("天正副本没有模型空间")?;
+    let missing: HashSet<_> = model
+        .issues
+        .iter()
+        .filter(|i| i.missing)
+        .map(|i| i.handle.as_str())
+        .collect();
+    let mut shapes = HashMap::<i64, Vec<(Ink, Shape)>>::new();
+    for item in &model.items {
+        if !missing.contains(item.handle.as_str()) {
+            if let Ok(id) = i64::from_str_radix(&item.handle, 16) {
+                shapes
+                    .entry(id)
+                    .or_default()
+                    .push((Ink::Block, item.shape.clone()));
+            }
+        }
+    }
+    Ok(mapping
+        .iter()
+        .filter_map(|(&original, ids)| {
+            let parts: Vec<_> = ids
+                .iter()
+                .filter_map(|id| shapes.get(id))
+                .flatten()
+                .cloned()
+                .collect();
+            let complete = ids.iter().all(|id| shapes.contains_key(id));
+            (!parts.is_empty()).then_some((original, Recovered { parts, complete }))
+        })
+        .collect())
+}
+
+fn decode_internal(
+    bytes: &[u8],
+    sha256: String,
+    recovered: &HashMap<i64, Recovered>,
+    only_roots: Option<&HashSet<i64>>,
+) -> Result<Drawing> {
     // LibreDWG can emit bare nan/inf in numeric fields and invalid UTF-8 in legacy text.
     let mut data = String::from_utf8_lossy(bytes).into_owned().into_bytes();
     let mut quoted = false;
@@ -414,6 +492,7 @@ pub fn decode(bytes: &[u8], sha256: String) -> Result<Drawing> {
     }
     let json: JsonDrawing = serde_json::from_slice(&data).context("读图器 JSON 无法识别")?;
     let mut d = Decoder {
+        recovered,
         raw: HashMap::with_capacity(json.objects.len()),
         classes: json
             .classes
@@ -537,7 +616,12 @@ pub fn decode(bytes: &[u8], sha256: String) -> Result<Drawing> {
     let mut out = Vec::new();
     for (id, name) in spaces {
         let b = &d.blocks[&id];
-        let roots = b.ids.clone();
+        let roots: Vec<_> = b
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| only_roots.is_none_or(|ids| ids.contains(id)))
+            .collect();
         let layout = if name.eq_ignore_ascii_case("*Model_Space") {
             "模型".to_owned()
         } else {
@@ -864,6 +948,28 @@ impl Decoder<'_> {
             }
             content = Content::Parts(parts);
         }
+        let use_native = name.starts_with("TCH_")
+            && issues.iter().any(|(missing, _)| *missing)
+            && self
+                .recovered
+                .get(&id)
+                .is_some_and(|r| r.complete || matches!(content, Content::None));
+        if use_native {
+            let native = &self.recovered[&id];
+            if native.complete {
+                issues.retain(|(missing, _)| !*missing);
+            }
+            issues.push((
+                false,
+                if native.complete {
+                    "由本机天正分解恢复，沿用原图层。"
+                } else {
+                    "天正只恢复了部分几何。"
+                }
+                .into(),
+            ));
+            content = Content::Parts(native.parts.clone());
+        }
         let entity = std::sync::Arc::new(Entity {
             kind: name.into(),
             layer: *self
@@ -871,7 +977,11 @@ impl Decoder<'_> {
                 .get(&h(&o, "layer"))
                 .unwrap_or(&self.layers.iter().position(|l| l.name == "0").unwrap_or(0)),
             ink: ink(&o["color"]),
-            ocs: matrix(&o, kind),
+            ocs: if use_native {
+                Transform::ID
+            } else {
+                matrix(&o, kind)
+            },
             invisible: flag(&o, "invisible")
                 || (kind == "ATTRIB" && (n(&o, "flags", 0.) as i32 & 1) != 0),
             constant: (n(&o, "flags", 0.) as i32 & 2) != 0,
@@ -1289,6 +1399,39 @@ fn decode_proxy(bytes: &[u8]) -> (Vec<(Ink, Shape)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_parts_use_the_original_handle_and_layer() {
+        let input = br#"{"OBJECTS":[
+          {"object":"LAYER","name":"WALLS","handle":[0,1,20],"color":{"index":2}},
+          {"object":"BLOCK_HEADER","name":"*Model_Space","handle":[0,1,31],"entities":[[4,1,40,40]]},
+          {"object":"BLOCK_HEADER","name":"Nested","handle":[0,1,32],"entities":[[4,1,41,41]]},
+          {"entity":"INSERT","handle":[0,1,40],"block_header":[4,1,32,32],"ins_pt":[10,20]},
+          {"entity":"TCH_WALL","handle":[0,1,41],"layer":[4,1,20,20]}
+        ]}"#;
+        let without = decode(input, "fixture".into()).unwrap();
+        assert_eq!(without.spaces[0].missing, 1);
+        let recovered = HashMap::from([(
+            41,
+            Recovered {
+                parts: vec![(Ink::Block, path(vec![Pt(1., 2.), Pt(3., 4.)], false, false))],
+                complete: true,
+            },
+        )]);
+        let drawing = decode_internal(input, "fixture".into(), &recovered, None).unwrap();
+        let space = &drawing.spaces[0];
+        assert_eq!(space.missing, 0);
+        let line = &space.items[0];
+        assert_eq!(line.handle, "29");
+        assert_eq!(drawing.layers[line.layer].name, "WALLS");
+        assert_eq!(line.bounds.min, Pt(11., 22.));
+        let mut layers = drawing.layers;
+        let mut state = LayerView::default();
+        assert!(state.visible(line, &layers));
+        state.change(&mut layers, |layers, _| layers[line.layer].visible = false);
+        assert!(!state.visible(line, &layers));
+        assert!(state.restore(&mut layers));
+        assert!(state.visible(line, &layers));
+    }
     #[test]
     fn legacy_block_walk_preserves_entity_order() {
         let drawing = decode(
