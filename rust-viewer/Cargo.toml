@@ -1,6 +1,6 @@
 [package]
 name = "tzcad-studio"
-version = "3.0.0-alpha.3"
+version = "3.0.0-alpha.4"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88"

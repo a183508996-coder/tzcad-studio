@@ -410,6 +410,7 @@ struct Scene {
     visited: HashSet<i64>,
     stack: HashSet<i64>,
     limit_hit: bool,
+    native_root: Option<i64>,
 }
 impl Scene {
     fn new() -> Self {
@@ -419,6 +420,7 @@ impl Scene {
             visited: HashSet::new(),
             stack: HashSet::new(),
             limit_hit: false,
+            native_root: None,
         }
     }
 }
@@ -446,13 +448,11 @@ fn native_shapes(
         .collect();
     let mut shapes = HashMap::<i64, Vec<(Ink, Shape)>>::new();
     for item in &model.items {
-        if !missing.contains(item.handle.as_str()) {
-            if let Ok(id) = i64::from_str_radix(&item.handle, 16) {
-                shapes
-                    .entry(id)
-                    .or_default()
-                    .push((Ink::Block, item.shape.clone()));
-            }
+        if let Ok(id) = i64::from_str_radix(&item.handle, 16) {
+            shapes
+                .entry(id)
+                .or_default()
+                .push((Ink::Block, item.shape.clone()));
         }
     }
     Ok(mapping
@@ -464,7 +464,9 @@ fn native_shapes(
                 .flatten()
                 .cloned()
                 .collect();
-            let complete = ids.iter().all(|id| shapes.contains_key(id));
+            let complete = ids
+                .iter()
+                .all(|id| shapes.contains_key(id) && !missing.contains(format!("{id:X}").as_str()));
             (!parts.is_empty()).then_some((original, Recovered { parts, complete }))
         })
         .collect())
@@ -640,6 +642,10 @@ fn decode_internal(
         let mut scene = Scene::new();
         let handles = roots.iter().filter(|r| d.raw.contains_key(r)).count();
         for &entity in &roots {
+            if only_roots.is_some() {
+                scene.native_root = Some(entity);
+                scene.visited.clear();
+            }
             d.flatten(entity, Transform::ID, zero, aci(7), &[], &[], &mut scene, 0);
         }
         if scene.limit_hit {
@@ -1028,7 +1034,7 @@ impl Decoder<'_> {
         };
         let color = resolve(e.ink);
         let combined = transform.then(e.ocs);
-        let handle = format!("{id:X}");
+        let handle = format!("{:X}", scene.native_root.unwrap_or(id));
         if scene.visited.insert(id) {
             for (missing, message) in &e.issues {
                 scene.issues.push(Issue {
@@ -1404,6 +1410,42 @@ fn decode_proxy(bytes: &[u8]) -> (Vec<(Ink, Shape)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_insert_parts_and_missing_children_follow_each_generated_root() {
+        let input = br#"{"OBJECTS":[
+          {"object":"BLOCK_HEADER","name":"*Model_Space","handle":[0,1,31],"entities":[[4,1,40,40],[4,1,41,41]]},
+          {"object":"BLOCK_HEADER","name":"Nested","handle":[0,1,32],"entities":[[4,1,42,42],[4,1,43,43]]},
+          {"entity":"INSERT","handle":[0,1,40],"block_header":[4,1,32,32],"ins_pt":[10,20]},
+          {"entity":"INSERT","handle":[0,1,41],"block_header":[4,1,32,32],"ins_pt":[20,30]},
+          {"entity":"LINE","handle":[0,1,42],"start":[1,2],"end":[3,4]},
+          {"entity":"TCH_UNKNOWN","handle":[0,1,43]}
+        ]}"#;
+        let filter = HashSet::from([40, 41]);
+        let drawing =
+            decode_internal(input, "fixture".into(), &HashMap::new(), Some(&filter)).unwrap();
+        let model = &drawing.spaces[0];
+        assert_eq!(
+            model
+                .items
+                .iter()
+                .map(|item| item.handle.as_str())
+                .collect::<Vec<_>>(),
+            ["28", "29"]
+        );
+        assert_eq!(model.items[0].bounds.min, Pt(11., 22.));
+        assert_eq!(model.items[1].bounds.min, Pt(21., 32.));
+        assert_eq!(
+            model
+                .issues
+                .iter()
+                .filter(|i| i.missing)
+                .map(|i| i.handle.as_str())
+                .collect::<Vec<_>>(),
+            ["28", "29"]
+        );
+    }
+
     #[test]
     fn native_parts_use_the_original_handle_and_layer() {
         let input = br#"{"OBJECTS":[
