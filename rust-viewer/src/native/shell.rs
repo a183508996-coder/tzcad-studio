@@ -45,6 +45,11 @@ fn quote(args: &[&OsStr]) -> Vec<u16> {
         if index > 0 {
             command.push(b' ' as u16);
         }
+        let quoted = arg.is_empty() || arg.encode_wide().any(|ch| matches!(ch, 9 | 32 | 34));
+        if !quoted {
+            command.extend(arg.encode_wide());
+            continue;
+        }
         command.push(b'"' as u16);
         let mut backslashes = 0;
         for ch in arg.encode_wide() {

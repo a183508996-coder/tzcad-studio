@@ -23,7 +23,7 @@ fn load_job(dir: &Path, sha: &str) -> Result<Option<(PathBuf, Mapping)>> {
         "原生缓存对应的图纸校验失败"
     );
     let mapping = parse_mapping(&fs::read_to_string(dir.join("geometry.txt"))?);
-    Ok(Some((output, mapping)))
+    Ok((!mapping.is_empty()).then_some((output, mapping)))
 }
 
 fn parse_mapping(text: &str) -> Mapping {
@@ -81,7 +81,7 @@ pub fn cached(sha: &str) -> Result<Option<(PathBuf, Mapping)>> {
 #[cfg(windows)]
 pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
     use std::ffi::OsStr;
-    use std::io::Write;
+    use std::fmt::Write;
     use std::time::{Duration, Instant};
     let targets: BTreeSet<_> = drawing
         .spaces
@@ -114,11 +114,11 @@ pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
     );
     let marker = format!("{}.marker", job.file_name().unwrap().to_string_lossy());
     fs::write(job.join(&marker), b"")?;
-    let mut writer = std::io::BufWriter::new(fs::File::create(&script)?);
+    let mut writer = String::new();
     writeln!(writer, "(vl-load-com)")?;
     writeln!(
         writer,
-        "(setq tzn (getvar \"DWGPREFIX\") tzcheck (and (= \"DRAWING.DWG\" (strcase (getvar \"DWGNAME\"))) (findfile (strcat tzn \"{marker}\"))))"
+        "(setq tzf nil tzn (getvar \"DWGPREFIX\") tzcheck (and (= \"DRAWING.DWG\" (strcase (getvar \"DWGNAME\"))) (findfile (strcat tzn \"{marker}\"))))"
     )?;
     writeln!(
         writer,
@@ -146,7 +146,7 @@ pub fn recover(path: &Path, drawing: &Drawing) -> Result<()> {
         writer,
         "(if (and tzcheck (not (findfile (strcat tzn \"complete.txt\")))) (close (open (strcat tzn \"failed.txt\") \"w\")))\n"
     )?;
-    writer.flush()?;
+    fs::write(&script, writer.replace('\n', "\r\n"))?;
     let child = shell::launch(
         &acad,
         &job,
