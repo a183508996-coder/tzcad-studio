@@ -5,14 +5,20 @@ mod native;
 mod view;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-fn inspect(path: &Path, tool: Option<&Path>) -> Result<()> {
+fn inspect(path: &Path, tool: Option<&Path>, use_cache: bool) -> Result<()> {
     let start = std::time::Instant::now();
-    let drawing = dwg::open(path, tool)?;
+    let drawing = if use_cache {
+        dwg::open(path, tool)?
+    } else {
+        dwg::open_baseline(path, tool)?
+    };
     let spaces:Vec<_>=drawing.spaces.iter().map(|s| serde_json::json!({
         "name":s.name,"roots":s.roots,"retained_handles":s.handles,"drawables":s.items.len(),
         "missing":model::missing_by_type(&s.issues).values().sum::<usize>(),
         "missing_by_type":model::missing_by_type(&s.issues),
         "precision_notes":s.issues.iter().filter(|i|!i.missing).count(),
+        "acis_outlines":s.issues.iter().filter(|i|i.message.starts_with("从 DWG 的标准 ACIS")).count(),
+        "dimension_shapes":s.issues.iter().filter(|i|i.message.starts_with("按标准标注")).count(),
         "native_recovered":s.issues.iter().filter(|i|i.message.starts_with("由本机天正")).count(),
     })).collect();
     println!(
@@ -34,7 +40,7 @@ fn main() -> Result<()> {
     }
     if args
         .first()
-        .is_some_and(|a| a == "--inspect" || a == "--native-inspect")
+        .is_some_and(|a| a == "--inspect" || a == "--native-inspect" || a == "--inspect-no-cache")
     {
         let path = PathBuf::from(args.get(1).context("用法: --inspect 图纸 [LibreDWG目录]")?);
         let tool = args.get(2).map(PathBuf::from);
@@ -42,7 +48,7 @@ fn main() -> Result<()> {
             let drawing = dwg::open_baseline(&path, tool.as_deref())?;
             native::recover(&path, &drawing)?;
         }
-        return inspect(&path, tool.as_deref());
+        return inspect(&path, tool.as_deref(), args[0] != "--inspect-no-cache");
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?;
     let options = eframe::NativeOptions {

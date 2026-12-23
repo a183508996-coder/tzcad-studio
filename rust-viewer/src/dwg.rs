@@ -12,21 +12,100 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn open(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
-    let (bytes, hash, exit_code) = read_json(path, supplied)?;
-    let mut drawing = match crate::native::cached(&hash).and_then(|job| {
-        job.map(|(output, mapping)| native_shapes(&output, supplied, &mapping))
-            .transpose()
-    }) {
-        Ok(Some(parts)) => decode_internal(&bytes, hash, &parts, None)?,
-        Ok(None) => decode(&bytes, hash)?,
-        Err(error) => {
-            let mut drawing = decode(&bytes, hash)?;
-            drawing.warnings.push(format!("天正缓存无法读取：{error}"));
-            drawing
-        }
+#[derive(Deserialize)]
+struct AcisOutline {
+    lines: Vec<Vec<[f64; 2]>>,
+    incomplete: bool,
+}
+
+type Outlines = HashMap<i64, AcisOutline>;
+
+struct ReadDrawing {
+    bytes: Vec<u8>,
+    hash: String,
+    exit: Option<i32>,
+    outlines: Outlines,
+    acis_warning: Option<String>,
+}
+
+fn acis_outlines(copy: &Path) -> Result<Outlines> {
+    let configured = env::var_os("TZCAD_ACIS_EXE");
+    let helper = configured.as_ref().map(PathBuf::from).or_else(|| {
+        let exe = env::current_exe().ok()?;
+        Some(exe.with_file_name(format!("tzcad-acis{}", env::consts::EXE_SUFFIX)))
+    });
+    let Some(helper) = helper else {
+        return Ok(Outlines::new());
     };
-    if let Some(code) = exit_code {
+    if !helper.is_file() && configured.is_none() {
+        return Ok(Outlines::new());
+    }
+    ensure!(
+        helper.is_absolute() && helper.is_file(),
+        "找不到配置的 ACIS 读取工具"
+    );
+    let output = copy.with_file_name("acis.json");
+    let mut command = Command::new(helper);
+    command
+        .arg(copy)
+        .arg(&output)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.spawn().context("无法启动 ACIS 读取工具")?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "ACIS 读取工具未成功完成");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("ACIS 读取超时");
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    ensure!(
+        fs::metadata(&output)?.len() <= 64 * 1024 * 1024,
+        "ACIS 轮廓数据超过读取上限"
+    );
+    Ok(serde_json::from_reader(fs::File::open(output)?)?)
+}
+
+pub fn open(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
+    open_with_cache(path, supplied, true)
+}
+
+pub fn open_baseline(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
+    open_with_cache(path, supplied, false)
+}
+
+fn open_with_cache(path: &Path, supplied: Option<&Path>, use_cache: bool) -> Result<Drawing> {
+    let input = read_json(path, supplied, true)?;
+    let mut warning = None;
+    let parts = if use_cache {
+        match crate::native::cached(&input.hash).and_then(|job| {
+            job.map(|(output, mapping)| native_shapes(&output, supplied, &mapping))
+                .transpose()
+        }) {
+            Ok(cached) => cached.unwrap_or_default(),
+            Err(error) => {
+                warning = Some(format!("天正缓存无法读取：{error}"));
+                HashMap::new()
+            }
+        }
+    } else {
+        HashMap::new()
+    };
+    let mut drawing = decode_internal(&input.bytes, input.hash, &parts, &input.outlines, None)?;
+    drawing.warnings.extend(warning);
+    drawing.warnings.extend(input.acis_warning);
+    if let Some(code) = input.exit {
         drawing
             .warnings
             .push(format!("LibreDWG 退出码 {code}，请核对读取范围。"));
@@ -34,12 +113,7 @@ pub fn open(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
     Ok(drawing)
 }
 
-pub fn open_baseline(path: &Path, supplied: Option<&Path>) -> Result<Drawing> {
-    let (bytes, hash, _) = read_json(path, supplied)?;
-    decode(&bytes, hash)
-}
-
-fn read_json(path: &Path, supplied: Option<&Path>) -> Result<(Vec<u8>, String, Option<i32>)> {
+fn read_json(path: &Path, supplied: Option<&Path>, read_acis: bool) -> Result<ReadDrawing> {
     let input = fs::canonicalize(path).with_context(|| format!("无法打开 {}", path.display()))?;
     let suffix = path
         .extension()
@@ -111,11 +185,21 @@ fn read_json(path: &Path, supplied: Option<&Path>) -> Result<(Vec<u8>, String, O
         status.code(),
         size
     );
-    Ok((
-        fs::read(output)?,
+    let (outlines, acis_warning) = if read_acis && suffix == "dwg" {
+        match acis_outlines(&copy) {
+            Ok(outlines) => (outlines, None),
+            Err(error) => (Outlines::new(), Some(format!("ACIS 边界无法读取：{error}"))),
+        }
+    } else {
+        (Outlines::new(), None)
+    };
+    Ok(ReadDrawing {
+        bytes: fs::read(output)?,
         hash,
-        (!status.success()).then(|| status.code().unwrap_or(-1)),
-    ))
+        exit: (!status.success()).then(|| status.code().unwrap_or(-1)),
+        outlines,
+        acis_warning,
+    })
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
@@ -397,6 +481,7 @@ struct Recovered {
 }
 struct Decoder<'a> {
     recovered: &'a HashMap<i64, Recovered>,
+    outlines: &'a Outlines,
     raw: HashMap<i64, &'a RawValue>,
     classes: HashMap<i64, String>,
     layers: Vec<Layer>,
@@ -424,8 +509,9 @@ impl Scene {
         }
     }
 }
+#[cfg(test)]
 pub fn decode(bytes: &[u8], sha256: String) -> Result<Drawing> {
-    decode_internal(bytes, sha256, &HashMap::new(), None)
+    decode_internal(bytes, sha256, &HashMap::new(), &Outlines::new(), None)
 }
 
 fn native_shapes(
@@ -437,8 +523,14 @@ fn native_shapes(
         return Ok(HashMap::new());
     }
     let ids: HashSet<_> = mapping.values().flatten().copied().collect();
-    let (bytes, hash, _) = read_json(output, supplied)?;
-    let drawing = decode_internal(&bytes, hash, &HashMap::new(), Some(&ids))?;
+    let input = read_json(output, supplied, false)?;
+    let drawing = decode_internal(
+        &input.bytes,
+        input.hash,
+        &HashMap::new(),
+        &input.outlines,
+        Some(&ids),
+    )?;
     let model = drawing.spaces.first().context("天正副本没有模型空间")?;
     let missing: HashSet<_> = model
         .issues
@@ -476,6 +568,7 @@ fn decode_internal(
     bytes: &[u8],
     sha256: String,
     recovered: &HashMap<i64, Recovered>,
+    outlines: &Outlines,
     only_roots: Option<&HashSet<i64>>,
 ) -> Result<Drawing> {
     // LibreDWG can emit bare nan/inf in numeric fields and invalid UTF-8 in legacy text.
@@ -500,6 +593,7 @@ fn decode_internal(
     let json: JsonDrawing = serde_json::from_slice(&data).context("读图器 JSON 无法识别")?;
     let mut d = Decoder {
         recovered,
+        outlines,
         raw: HashMap::with_capacity(json.objects.len()),
         classes: json
             .classes
@@ -910,7 +1004,12 @@ impl Decoder<'_> {
                     clip: vec![],
                 };
             }
-            k if k.starts_with("DIMENSION") && h(&o, "block") != 0 => {
+            k if k.starts_with("DIMENSION")
+                && self
+                    .blocks
+                    .get(&h(&o, "block"))
+                    .is_some_and(|block| !block.ids.is_empty()) =>
+            {
                 let block = h(&o, "block");
                 content = Content::Insert {
                     block,
@@ -923,6 +1022,35 @@ impl Decoder<'_> {
                     attributes: vec![],
                     clip: vec![],
                 };
+            }
+            "DIMENSION_ALIGNED" | "DIMENSION_LINEAR" => {
+                if let Some(shapes) = dimension_lines(&o, &self.value(h(&o, "dimstyle")), kind) {
+                    for shape in shapes {
+                        push(&mut parts, shape);
+                    }
+                    issues.push((
+                        false,
+                        "按标准标注定义点恢复。字距、箭头及原样式需要核对。".into(),
+                    ));
+                } else {
+                    issues.push((true, "标注缺少有效显示块或可验证的定义点。".into()));
+                }
+            }
+            "REGION" | "BODY" if self.outlines.contains_key(&id) => {
+                let outline = &self.outlines[&id];
+                for line in &outline.lines {
+                    let points = line.iter().map(|&[x, y]| Pt(x, y)).collect();
+                    push(&mut parts, path(points, false, false));
+                }
+                issues.push((
+                    outline.incomplete,
+                    if outline.incomplete {
+                        "ACIS 仅恢复部分边界；复杂曲线需要核对。"
+                    } else {
+                        "从 DWG 的标准 ACIS 数据恢复二维边界。填充和三维外观需要核对。"
+                    }
+                    .into(),
+                ));
             }
             "BLOCK" | "ENDBLK" | "SEQEND" | "VERTEX_2D" | "VERTEX_3D" | "VIEWPORT" => {
                 if kind == "VIEWPORT" {
@@ -1156,6 +1284,131 @@ impl Decoder<'_> {
         }
     }
 }
+
+fn dimension_lines(o: &Value, style: &Value, kind: &str) -> Option<Vec<Shape>> {
+    if !matches!(kind, "DIMENSION_LINEAR" | "DIMENSION_ALIGNED")
+        || n(o, "oblique_angle", 0.).abs() > 1e-10
+        || !["xline1_pt", "xline2_pt", "def_pt", "text_midpt"]
+            .iter()
+            .all(|key| {
+                o[*key].as_array().is_some_and(|v| {
+                    v.len() >= 2
+                        && v[..2]
+                            .iter()
+                            .all(|c| c.as_f64().is_some_and(f64::is_finite))
+                })
+            })
+    {
+        return None;
+    }
+    let extrusion = &o["extrusion"];
+    if extrusion.is_array() && (pt(extrusion) != Pt(0., 0.) || number(&extrusion[2], 1.) != 1.) {
+        return None;
+    }
+    if n(style, "DIMLUNIT", -1.) != 2. {
+        return None;
+    }
+    let first = p(o, "xline1_pt");
+    let second = p(o, "xline2_pt");
+    let base = p(o, "def_pt");
+    let delta = Pt(second.0 - first.0, second.1 - first.1);
+    let length = first.distance(second);
+    if length <= 1e-8 {
+        return None;
+    }
+    let mut along = if kind == "DIMENSION_ALIGNED" {
+        Pt(delta.0 / length, delta.1 / length)
+    } else {
+        let (sin, cos) = o["dim_rotation"].as_f64()?.sin_cos();
+        Pt(cos, sin)
+    };
+    let dot = |a: Pt, b: Pt| a.0 * b.0 + a.1 * b.1;
+    if dot(delta, along) < 0. {
+        along = Pt(-along.0, -along.1);
+    }
+    let across = Pt(-along.1, along.0);
+    let move_by = |p: Pt, v: Pt, d: f64| Pt(p.0 + v.0 * d, p.1 + v.1 * d);
+    let offset = |start: Pt| dot(Pt(base.0 - start.0, base.1 - start.1), across);
+    let extent = dot(delta, along);
+    let measured = o["act_measurement"].as_f64()?;
+    if extent <= 1e-8 || !measured.is_finite() || (measured - extent).abs() > extent.max(1.) * 1e-5
+    {
+        return None;
+    }
+    let scale = n(style, "DIMSCALE", 1.);
+    let height = n(style, "DIMTXT", 0.) * scale;
+    if !height.is_finite() || height <= 0. {
+        return None;
+    }
+    let a = move_by(first, across, offset(first));
+    let b = move_by(second, across, offset(second));
+    let mut shapes = vec![path(vec![a, b], false, false)];
+    for (start, end, suppress) in [(first, a, "DIMSE1"), (second, b, "DIMSE2")] {
+        let d = offset(start);
+        if d.abs() > 1e-8 && !flag(style, suppress) {
+            let gap = (n(style, "DIMEXO", 0.) * scale).clamp(0., d.abs());
+            let overhang = (n(style, "DIMEXE", 0.) * scale).max(0.);
+            shapes.push(path(
+                vec![
+                    move_by(start, across, gap * d.signum()),
+                    move_by(end, across, overhang * d.signum()),
+                ],
+                false,
+                false,
+            ));
+        }
+    }
+    let override_text = s(o, "user_text");
+    if override_text != " " {
+        let mut value = measured * n(style, "DIMLFAC", 1.).abs();
+        let increment = n(style, "DIMRND", 0.);
+        if increment > 0. {
+            value = (value / increment).round() * increment;
+        }
+        let digits = n(style, "DIMDEC", 0.).clamp(0., 8.) as usize;
+        let mut number = format!("{value:.digits$}");
+        let suppression = n(style, "DIMZIN", 0.) as u32;
+        if suppression & 8 != 0 && number.contains('.') {
+            number = number.trim_end_matches('0').trim_end_matches('.').into();
+        }
+        if suppression & 4 != 0 && number.starts_with("0.") {
+            number.remove(0);
+        }
+        if let Some(separator) =
+            char::from_u32(n(style, "DIMDSEP", 46.) as u32).filter(|c| *c == ',' || *c == '.')
+        {
+            number = number.replace('.', &separator.to_string());
+        }
+        let post = s(style, "DIMPOST");
+        let label = if override_text.is_empty() {
+            if post.contains("<>") {
+                post.replace("<>", &number)
+            } else {
+                format!("{number}{post}")
+            }
+        } else {
+            override_text.replace("<>", &number)
+        };
+        let center = p(o, "text_midpt");
+        let mut angle = along.1.atan2(along.0) + n(o, "text_rotation", 0.);
+        if angle.cos() < 0. {
+            angle += std::f64::consts::PI;
+        }
+        shapes.push(Shape::Text {
+            at: move_by(
+                center,
+                Pt(angle.cos(), angle.sin()),
+                -0.28 * height * label.chars().count() as f64,
+            ),
+            value: read_text(&label),
+            height,
+            angle,
+            width: 1.,
+        });
+    }
+    Some(shapes)
+}
+
 fn spline(ctrl: &[Pt], weights: &[f64], knots: &[f64], d: usize) -> Vec<Pt> {
     if d == 0 || d > 20 || ctrl.len() <= d || knots.len() != ctrl.len() + d + 1 {
         return vec![];
@@ -1422,8 +1675,14 @@ mod tests {
           {"entity":"TCH_UNKNOWN","handle":[0,1,43]}
         ]}"#;
         let filter = HashSet::from([40, 41]);
-        let drawing =
-            decode_internal(input, "fixture".into(), &HashMap::new(), Some(&filter)).unwrap();
+        let drawing = decode_internal(
+            input,
+            "fixture".into(),
+            &HashMap::new(),
+            &Outlines::new(),
+            Some(&filter),
+        )
+        .unwrap();
         let model = &drawing.spaces[0];
         assert_eq!(
             model
@@ -1464,7 +1723,8 @@ mod tests {
                 complete: true,
             },
         )]);
-        let drawing = decode_internal(input, "fixture".into(), &recovered, None).unwrap();
+        let drawing =
+            decode_internal(input, "fixture".into(), &recovered, &Outlines::new(), None).unwrap();
         let space = &drawing.spaces[0];
         assert_eq!(space.missing, 0);
         let line = &space.items[0];
@@ -1479,6 +1739,30 @@ mod tests {
         assert!(state.restore(&mut layers));
         assert!(state.visible(line, &layers));
     }
+
+    #[test]
+    fn standard_dimension_checks_measurement_and_uses_stored_style() {
+        let mut obj = serde_json::json!({
+            "xline1_pt":[0,0,0], "xline2_pt":[20,0,0], "def_pt":[20,6,0],
+            "text_midpt":[10,7], "dim_rotation":0, "act_measurement":20,
+            "extrusion":[0,0,1]
+        });
+        let style = serde_json::json!({
+            "DIMLUNIT":2, "DIMSCALE":1, "DIMTXT":2, "DIMEXE":1, "DIMEXO":1,
+            "DIMLFAC":0.5, "DIMDEC":2, "DIMPOST":"<> mm", "DIMZIN":8
+        });
+        let shapes = dimension_lines(&obj, &style, "DIMENSION_LINEAR").unwrap();
+        assert_eq!(shapes.len(), 4);
+        if let Shape::Path { points, .. } = &shapes[0] {
+            assert_eq!(points, &[Pt(0., 6.), Pt(20., 6.)]);
+        } else {
+            panic!("missing dimension line");
+        }
+        assert!(matches!(&shapes[3], Shape::Text {value, ..} if value == "10 mm"));
+        obj["act_measurement"] = serde_json::json!(19);
+        assert!(dimension_lines(&obj, &style, "DIMENSION_LINEAR").is_none());
+    }
+
     #[test]
     fn legacy_block_walk_preserves_entity_order() {
         let drawing = decode(

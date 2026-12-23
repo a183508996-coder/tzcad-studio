@@ -24,3 +24,5 @@ jobs:
             throw "Expected missing-installation status. Output: $output"
           }
           exit 0
+      - name: Build standalone ACIS helper
+        run: cargo build --locked --manifest-path rust-acis-helper/Cargo.toml --release

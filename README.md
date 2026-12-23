@@ -31,6 +31,10 @@ cargo test --locked --release --manifest-path rust-viewer/Cargo.toml
 
 导出的图片和 PDF 反映当前空间的可见图层，旁边会生成兼容性报告。测量批注单独保存，与输入图纸的校验值关联。原 DWG/DXF 只读。
 
+### 无天正授权的读取
+
+在标准标注的显示块缺失时，程序可根据定义点和标注样式恢复一部分线性标注。另行构建并置于程序旁的 [ACIS 助手](rust-acis-helper) 可读取标准 DWG 中的面域和实体边界。两个功能均可用于无缓存的图纸。命令行使用 --inspect-no-cache 比较完全独立的读图结果。ACIS 显示二维轮廓，标注样式和填充仍需复核。
+
 ## 源码
 
 - [Rust 独立预览版](rust-viewer)
