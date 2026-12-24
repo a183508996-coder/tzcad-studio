@@ -81,11 +81,32 @@ impl Session {
             .to_string_lossy()
             .into_owned()
     }
-    fn fit(&mut self) {
-        if let Some(cam) = self.camera.take() {
+    fn fit(&mut self, size: [f32; 2]) {
+        let turns = self.camera.map_or(0, |camera| camera.turns);
+        if let Some(cam) = self.camera {
             self.views.push(cam);
         }
+        self.camera = self
+            .space()
+            .bounds
+            .map(|bounds| Camera::fit(bounds, size, turns));
         self.cache = None;
+    }
+
+    fn rotate(&mut self, step: Option<i8>, size: [f32; 2]) {
+        let mut camera = self.camera.unwrap_or_else(|| {
+            self.space()
+                .bounds
+                .map(|bounds| Camera::fit(bounds, size, 0))
+                .unwrap_or_default()
+        });
+        let turns = step.map_or(0, |step| (camera.turns as i8 + step).rem_euclid(4) as u8);
+        if camera.turns != turns {
+            self.views.push(camera);
+            camera.turns = turns;
+            self.camera = Some(camera);
+            self.cache = None;
+        }
     }
     fn hide(&mut self, layer: usize, isolate: bool) {
         let parents: Vec<_> = if isolate {
@@ -148,6 +169,7 @@ pub struct App {
     print: bool,
     recent: Vec<PathBuf>,
     nav: Option<Instant>,
+    fullscreen: bool,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
@@ -208,6 +230,7 @@ impl App {
             print: false,
             recent: vec![],
             nav: None,
+            fullscreen: false,
         };
         for file in paths {
             app.open(file, ctx);
@@ -408,7 +431,7 @@ impl App {
             }){
                 let b=items[i].bounds;d.selected=Some(i);
                 if let Some(cam)=d.camera{d.views.push(cam);}
-                d.camera=Some(Camera::fit(Rect{min:Pt(b.min.0-2.,b.min.1-2.),max:Pt(b.max.0+2.,b.max.1+2.)},size));
+                d.camera=Some(Camera::fit(Rect{min:Pt(b.min.0-2.,b.min.1-2.),max:Pt(b.max.0+2.,b.max.1+2.)},size,d.camera.map_or(0, |camera| camera.turns)));
                 self.status="已定位匹配对象".into();return
             }
         }
@@ -528,13 +551,14 @@ impl App {
         });
     }
     fn execute(&mut self, ctx: &Context) {
+        let size = self.last_size;
         let text = std::mem::take(&mut self.command);
         let text = text.trim();
         match text.to_ascii_uppercase().as_str() {
             "OPEN" => self.browse(ctx),
             "FIT" | "ZOOM E" => {
                 if let Some(d) = self.doc_mut() {
-                    d.fit();
+                    d.fit(size);
                 }
             }
             "DIST" => self.select_mode(Mode::Distance),
@@ -560,7 +584,13 @@ impl App {
             }
         }
     }
+    fn toggle_fullscreen(&mut self, ctx: &Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
     fn top(&mut self, ctx: &Context) {
+        let size = self.last_size;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
@@ -586,7 +616,7 @@ impl App {
                 ui.separator();
                 if ui.button("全图").clicked() {
                     if let Some(d) = self.doc_mut() {
-                        d.fit();
+                        d.fit(size);
                     }
                 }
                 if ui.button("框选").clicked() {
@@ -598,6 +628,35 @@ impl App {
                             d.camera = Some(cam);
                         }
                     }
+                }
+                ui.separator();
+                let turns = self.doc().and_then(|d| d.camera).map_or(0, |c| c.turns);
+                ui.add_enabled_ui(self.doc().is_some(), |ui| {
+                    ui.menu_button(format!("旋转 {}°", u16::from(turns) * 90), |menu| {
+                        for (label, step) in [
+                            ("顺时针 90° · E", Some(1)),
+                            ("逆时针 90° · Q", Some(-1)),
+                            ("恢复 0°", None),
+                        ] {
+                            if menu.button(label).clicked() {
+                                if let Some(d) = self.doc_mut() {
+                                    d.rotate(step, size);
+                                }
+                                menu.close();
+                            }
+                        }
+                    });
+                });
+                if ui
+                    .button(if self.fullscreen {
+                        "退出全屏"
+                    } else {
+                        "全屏"
+                    })
+                    .on_hover_text("F11 切换全屏 · Esc 退出")
+                    .clicked()
+                {
+                    self.toggle_fullscreen(ctx);
                 }
                 ui.separator();
                 ui.menu_button("测量与批注", |ui| {
@@ -1093,7 +1152,21 @@ impl eframe::App for App {
         if keys.0 {
             self.browse(ctx);
         }
+        let size = self.last_size;
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            self.toggle_fullscreen(ctx);
+        }
         if !ctx.wants_keyboard_input() {
+            let turn = ctx.input(|i| match (i.key_pressed(Key::Q), i.key_pressed(Key::E)) {
+                (true, false) => Some(-1),
+                (false, true) => Some(1),
+                _ => None,
+            });
+            if let Some(step) = turn {
+                if let Some(d) = self.doc_mut() {
+                    d.rotate(Some(step), size);
+                }
+            }
             if keys.1 {
                 self.review_change(false);
             }
@@ -1102,7 +1175,7 @@ impl eframe::App for App {
             }
             if keys.4 {
                 if let Some(d) = self.doc_mut() {
-                    d.fit();
+                    d.fit(size);
                 }
             }
             if keys.6 && self.mode == Mode::Area {
@@ -1112,7 +1185,9 @@ impl eframe::App for App {
         if keys.3 {
             self.show_panel = !self.show_panel;
         }
-        if keys.5 {
+        if keys.5 && self.fullscreen && !ctx.wants_keyboard_input() {
+            self.toggle_fullscreen(ctx);
+        } else if keys.5 {
             self.select_mode(Mode::Select);
         }
         self.top(ctx);

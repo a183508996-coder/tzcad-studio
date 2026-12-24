@@ -1,5 +1,6 @@
 mod app;
 mod dwg;
+mod mcp;
 mod model;
 mod native;
 mod view;
@@ -12,27 +13,18 @@ fn inspect(path: &Path, tool: Option<&Path>, use_cache: bool) -> Result<()> {
     } else {
         dwg::open_baseline(path, tool)?
     };
-    let spaces:Vec<_>=drawing.spaces.iter().map(|s| serde_json::json!({
-        "name":s.name,"roots":s.roots,"retained_handles":s.handles,"drawables":s.items.len(),
-        "missing":model::missing_by_type(&s.issues).values().sum::<usize>(),
-        "missing_by_type":model::missing_by_type(&s.issues),
-        "precision_notes":s.issues.iter().filter(|i|!i.missing).count(),
-        "acis_outlines":s.issues.iter().filter(|i|i.message.starts_with("从 DWG 的标准 ACIS")).count(),
-        "dimension_shapes":s.issues.iter().filter(|i|i.message.starts_with("按标准标注")).count(),
-        "native_recovered":s.issues.iter().filter(|i|i.message.starts_with("由本机天正")).count(),
-    })).collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "spaces":spaces,"layers":drawing.layers.len(),"units":drawing.units,"attached_references":drawing.external_refs.len(),
-            "original_unchanged":dwg::hash_file(path)?==drawing.sha256,"warnings":drawing.warnings,
-            "elapsed_ms":start.elapsed().as_millis()
-        }))?
-    );
+    let mut summary = mcp::summary(&drawing);
+    summary["original_unchanged"] = serde_json::json!(dwg::hash_file(path)? == drawing.sha256);
+    summary["elapsed_ms"] = serde_json::json!(start.elapsed().as_millis());
+    println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--mcp") {
+        anyhow::ensure!(args.len() == 2, "用法: --mcp 图纸目录");
+        return mcp::run(Path::new(&args[1]));
+    }
     if args.first().is_some_and(|a| a == "--native-status") {
         let (exe, profile) = native::setup::resolve()?;
         println!("{}", serde_json::json!({"acad":exe,"profile":profile}));

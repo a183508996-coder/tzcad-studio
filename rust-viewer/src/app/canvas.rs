@@ -106,7 +106,7 @@ impl App {
                 let mut camera = d.camera.unwrap_or_else(|| {
                     d.space()
                         .bounds
-                        .map(|b| Camera::fit(b, self.last_size))
+                        .map(|b| Camera::fit(b, self.last_size, 0))
                         .unwrap_or_default()
                 });
                 let pan = response.dragged_by(egui::PointerButton::Middle)
@@ -139,11 +139,9 @@ impl App {
                                 let r = Box2::from_two_pos(a, b);
                                 d.views.push(camera);
                                 camera = Camera::fit(
-                                    Rect {
-                                        min: camera.world(r.left_bottom(), rect),
-                                        max: camera.world(r.right_top(), rect),
-                                    },
+                                    camera.world_box(r, rect),
                                     self.last_size,
+                                    camera.turns,
                                 );
                             }
                         }
@@ -351,7 +349,7 @@ fn draw(
         let screen = |p| camera.screen(p, rect);
         let mut clip = rect;
         for r in &item.clips {
-            clip = clip.intersect(Box2::from_two_pos(screen(r.min), screen(r.max)));
+            clip = clip.intersect(camera.screen_box(*r, rect));
         }
         if !clip.is_positive() {
             continue;
@@ -415,6 +413,7 @@ fn draw(
                 }
                 flush(&mut shapes, &mut mesh, batch);
                 let p = screen(*at);
+                let screen_angle = camera.screen_angle(*angle);
                 for (j, text) in value.lines().enumerate() {
                     let galley = painter.layout_no_wrap(
                         text.into(),
@@ -422,11 +421,12 @@ fn draw(
                         color,
                     );
                     let shape = egui::epaint::TextShape::new(
-                        p + egui::vec2(0., (j as f32 - 0.8) * size * 1.1),
+                        p + egui::emath::Rot2::from_angle(screen_angle)
+                            * egui::vec2(0., (j as f32 - 0.8) * size * 1.1),
                         galley,
                         color,
                     )
-                    .with_angle(-*angle as f32);
+                    .with_angle(screen_angle);
                     shapes.push((clip, egui::Shape::Text(shape)));
                 }
             }

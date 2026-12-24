@@ -8,41 +8,57 @@ use std::{fmt::Write as _, fs, path::Path};
 pub struct Camera {
     pub center: Pt,
     pub scale: f64,
+    pub turns: u8,
 }
 impl Default for Camera {
     fn default() -> Self {
         Self {
             center: Pt(0., 0.),
             scale: 1.,
+            turns: 0,
         }
     }
 }
 impl Camera {
-    pub fn fit(bounds: Rect, size: [f32; 2]) -> Self {
+    pub fn fit(bounds: Rect, size: [f32; 2], turns: u8) -> Self {
         let w = (bounds.max.0 - bounds.min.0).max(1e-6);
         let h = (bounds.max.1 - bounds.min.1).max(1e-6);
+        let (w, h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
         Self {
             center: bounds.center(),
             scale: ((size[0] as f64 * 0.9 / w).min(size[1] as f64 * 0.9 / h)).clamp(1e-9, 1e9),
+            turns,
+        }
+    }
+    fn rotate(p: Pt, turns: u8) -> Pt {
+        match turns % 4 {
+            0 => p,
+            1 => Pt(p.1, -p.0),
+            2 => Pt(-p.0, -p.1),
+            _ => Pt(-p.1, p.0),
         }
     }
     pub fn screen(self, p: Pt, r: egui::Rect) -> egui::Pos2 {
-        r.center()
-            + egui::vec2(
-                ((p.0 - self.center.0) * self.scale) as f32,
-                ((self.center.1 - p.1) * self.scale) as f32,
-            )
+        let p = Self::rotate(Pt(p.0 - self.center.0, p.1 - self.center.1), self.turns);
+        r.center() + egui::vec2((p.0 * self.scale) as f32, (-p.1 * self.scale) as f32)
     }
-    pub fn world(self, p: egui::Pos2, r: egui::Rect) -> Pt {
-        let delta = p - r.center();
-        Pt(
-            self.center.0 + delta.x as f64 / self.scale,
-            self.center.1 - delta.y as f64 / self.scale,
+    pub fn screen_box(self, bounds: Rect, r: egui::Rect) -> egui::Rect {
+        egui::Rect::from_two_pos(self.screen(bounds.min, r), self.screen(bounds.max, r))
+    }
+    fn world_delta(self, delta: egui::Vec2) -> Pt {
+        Self::rotate(
+            Pt(delta.x as f64 / self.scale, -delta.y as f64 / self.scale),
+            4 - self.turns,
         )
     }
+    pub fn world(self, p: egui::Pos2, r: egui::Rect) -> Pt {
+        let delta = self.world_delta(p - r.center());
+        Pt(self.center.0 + delta.0, self.center.1 + delta.1)
+    }
     pub fn pan(&mut self, delta: egui::Vec2) {
-        self.center.0 -= delta.x as f64 / self.scale;
-        self.center.1 += delta.y as f64 / self.scale;
+        let delta = self.world_delta(delta);
+        self.center.0 -= delta.0;
+        self.center.1 -= delta.1;
     }
     pub fn zoom(&mut self, factor: f64, point: egui::Pos2, rect: egui::Rect) {
         let before = self.world(point, rect);
@@ -51,13 +67,18 @@ impl Camera {
         self.center.0 += before.0 - after.0;
         self.center.1 += before.1 - after.1;
     }
+    pub fn world_box(self, selection: egui::Rect, viewport: egui::Rect) -> Rect {
+        Rect::point(self.world(selection.left_bottom(), viewport))
+            .join(Rect::point(self.world(selection.right_top(), viewport)))
+    }
     pub fn visible(self, r: egui::Rect) -> Rect {
-        Rect {
-            min: self.world(r.left_bottom(), r),
-            max: self.world(r.right_top(), r),
-        }
+        self.world_box(r, r)
+    }
+    pub fn screen_angle(self, angle: f64) -> f32 {
+        (self.turns as f64 * std::f64::consts::FRAC_PI_2 - angle) as f32
     }
 }
+
 pub fn hit(
     space: &Space,
     p: Pt,
@@ -244,7 +265,7 @@ pub fn svg(
         .map(|item| item.bounds)
         .reduce(Rect::join)
         .context("当前没有可导出的可见图元")?;
-    let cam = Camera::fit(bounds, [2400., 1490.]);
+    let cam = Camera::fit(bounds, [2400., 1490.], 0);
     let screen = |p: Pt| {
         (
             1200. + (p.0 - cam.center.0) * cam.scale,
@@ -402,6 +423,32 @@ pub fn export(path: &Path, format: &str, svg: &str, issues: &[Issue]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarter_turns_keep_picking_clips_and_pan_in_world_coordinates() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(500., 300.));
+        let bounds = Rect {
+            min: Pt(-10., -5.),
+            max: Pt(10., 5.),
+        };
+        let point = Pt(8., 3.);
+        for turns in 0..4 {
+            let mut camera = Camera::fit(bounds, [500., 300.], turns);
+            let screen = camera.screen(point, rect);
+            assert!(camera.world(screen, rect).distance(point) < 1e-6);
+            let clip = camera.screen_box(bounds, rect);
+            assert!(clip.contains(screen));
+            let zoom_box = camera.world_box(clip, rect);
+            assert!(zoom_box.min.distance(bounds.min) < 1e-6);
+            assert!(zoom_box.max.distance(bounds.max) < 1e-6);
+            let delta = egui::vec2(30., -10.);
+            camera.pan(delta);
+            assert!(camera.screen(point, rect).distance(screen + delta) < 0.001);
+        }
+        let camera = Camera::fit(bounds, [500., 300.], 1);
+        assert!(camera.screen(Pt(1., 0.), rect).y > rect.center().y);
+    }
+
     #[test]
     fn zoom_keeps_anchor() {
         let r = egui::Rect::from_min_size(egui::pos2(20., 10.), egui::vec2(500., 400.));
@@ -409,6 +456,7 @@ mod tests {
         let mut cam = Camera {
             center: Pt(1e8, 2e8),
             scale: 0.02,
+            turns: 1,
         };
         let before = cam.world(cursor, r);
         cam.zoom(1.4, cursor, r);

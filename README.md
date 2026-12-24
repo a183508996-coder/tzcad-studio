@@ -40,3 +40,22 @@ cargo test --locked --release --manifest-path rust-viewer/Cargo.toml
 - [Rust 独立预览版](rust-viewer)
 - [历史 C# 实现](TzCadViewer)及[历史功能说明](docs/HANDOFF.md)
 - [许可证](LICENSE)
+
+## 画布旋转、全屏和 MCP
+
+工具栏「旋转」支持每次顺时针或逆时针 90°，也可用 E、Q，或在菜单恢复 0°。全屏使用 F11，Esc 退出。旋转以当前视图中心为轴，测量和图纸数据仍使用原坐标。导出的参考图沿用图纸原方向。
+
+MCP 通过本地标准输入输出启动，不监听网络。它提供 inspect_drawing、list_layers、list_issues 三个只读工具。调用时传相对于启动目录的 DWG 或 DXF 路径，例如 project/plan.dwg。只为可信 MCP 客户端配置所需图纸目录。
+
+通用 MCP 客户端的 JSON 配置示例
+
+```json
+{
+  "mcpServers": {
+    "tzcad": {
+      "command": "C:/Tools/TzCAD/tzcad-studio.exe",
+      "args": ["--mcp", "D:/Drawings"]
+    }
+  }
+}
+```
