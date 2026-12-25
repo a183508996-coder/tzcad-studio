@@ -26,7 +26,7 @@ Rust 程序使用本机 [GNU LibreDWG](https://www.gnu.org/software/libredwg/) �
 cargo build --locked --release --manifest-path rust-viewer/Cargo.toml
 cargo test --locked --release --manifest-path rust-viewer/Cargo.toml
 .\rust-viewer\target\release\tzcad-studio.exe
-.\rust-viewer\target\release\tzcad-studio.exe --inspect .\sample.dwg
+.\rust-viewer\target\release\tzcad-cli.exe --inspect .\sample.dwg
 ```
 
 导出的图片和 PDF 反映当前空间的可见图层，旁边会生成兼容性报告。测量批注单独保存，与输入图纸的校验值关联。原 DWG/DXF 只读。
@@ -45,6 +45,8 @@ cargo test --locked --release --manifest-path rust-viewer/Cargo.toml
 
 工具栏「旋转」支持每次顺时针或逆时针 90°，也可用 E、Q，或在菜单恢复 0°。全屏使用 F11，Esc 退出。旋转以当前视图中心为轴，测量和图纸数据仍使用原坐标。导出的参考图沿用图纸原方向。
 
+Windows 下双击 tzcad-studio.exe 直接打开浏览窗口。终端命令和 MCP 使用 tzcad-cli.exe。两个程序可放在同一目录，并共用 LibreDWG 和可选的 ACIS 助手。
+
 MCP 通过本地标准输入输出启动，不监听网络。它提供 inspect_drawing、list_layers、list_issues 三个只读工具。调用时传相对于启动目录的 DWG 或 DXF 路径，例如 project/plan.dwg。只为可信 MCP 客户端配置所需图纸目录。
 
 通用 MCP 客户端的 JSON 配置示例
@@ -53,7 +55,7 @@ MCP 通过本地标准输入输出启动，不监听网络。它提供 inspect_d
 {
   "mcpServers": {
     "tzcad": {
-      "command": "C:/Tools/TzCAD/tzcad-studio.exe",
+      "command": "C:/Tools/TzCAD/tzcad-cli.exe",
       "args": ["--mcp", "D:/Drawings"]
     }
   }

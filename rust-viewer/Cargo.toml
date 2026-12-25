@@ -1,9 +1,15 @@
 [package]
 name = "tzcad-studio"
-version = "3.0.0-alpha.6"
+default-run = "tzcad-studio"
+version = "3.0.0-alpha.7"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88"
+
+[[bin]]
+name = "tzcad-cli"
+path = "src/cli.rs"
+test = false
 
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }

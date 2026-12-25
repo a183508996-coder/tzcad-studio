@@ -19,10 +19,24 @@ jobs:
         run: |
           cargo build --locked --manifest-path rust-viewer/Cargo.toml --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $output = & ./rust-viewer/target/release/tzcad-studio.exe --native-status 2>&1
+          $output = & ./rust-viewer/target/release/tzcad-cli.exe --native-status 2>&1
           if ($LASTEXITCODE -ne 1 -or "$output" -notmatch '未找到已安装并配置天正的 AutoCAD') {
             throw "Expected missing-installation status. Output: $output"
           }
           exit 0
+      - name: Check CLI MCP startup
+        shell: pwsh
+        run: |
+          $messages = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          )
+          $reply = @($messages | & ./rust-viewer/target/release/tzcad-cli.exe --mcp $PWD.Path)
+          if ($LASTEXITCODE -or $reply.Count -ne 2) { throw 'MCP startup failed' }
+          $tools = ($reply[1] | ConvertFrom-Json).result.tools.name
+          foreach ($name in 'inspect_drawing','list_layers','list_issues') {
+            if ($name -notin $tools) { throw "MCP tool missing: $name" }
+          }
       - name: Build standalone ACIS helper
         run: cargo build --locked --manifest-path rust-acis-helper/Cargo.toml --release
